@@ -1,0 +1,138 @@
+name: estante
+services:
+  auth-db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: ${AUTH_DB_NAME:-authdb}
+      POSTGRES_USER: ${AUTH_DB_USER:-authuser}
+      POSTGRES_PASSWORD: ${AUTH_DB_PASSWORD:?Ejecuta python scripts/preparar_entorno.py}
+    volumes:
+      - auth-data:/var/lib/postgresql/data
+    networks: [auth-net]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  catalog-db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: ${CATALOG_DB_NAME:-catalogdb}
+      POSTGRES_USER: ${CATALOG_DB_USER:-cataloguser}
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Ejecuta python scripts/preparar_entorno.py}
+    volumes:
+      - catalog-data:/var/lib/postgresql/data
+    networks: [catalog-net]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  auth-service:
+    build: ./auth-service
+    image: estante-auth:1.0
+    command: [sh, -c, 'python manage.py migrate --noinput && python manage.py seed_demo && exec gunicorn auth_service.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 2 --timeout 30 --graceful-timeout 20 --access-logfile - --error-logfile -']
+    environment:
+      DATABASE_URL: postgresql://${AUTH_DB_USER:-authuser}:${AUTH_DB_PASSWORD}@auth-db:5432/${AUTH_DB_NAME:-authdb}
+      DJANGO_SECRET_KEY: ${AUTH_DJANGO_SECRET_KEY:?Ejecuta python scripts/preparar_entorno.py}
+      DJANGO_DEBUG: 'false'
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,auth-service,catalog-service,estante.local}
+      JWT_SECRET: ${JWT_SECRET:?Ejecuta python scripts/preparar_entorno.py}
+      JWT_ISSUER: ${JWT_ISSUER:-estante-auth}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-estante-catalogo}
+      JWT_EXPIRATION_SECONDS: ${JWT_EXPIRATION_SECONDS:-3600}
+      AUTH_LOGIN_RATE: ${AUTH_LOGIN_RATE:-10}
+      AUTH_REGISTER_RATE: ${AUTH_REGISTER_RATE:-6}
+      TRUSTED_PROXY_HEADER: X-Real-IP
+      DEMO_ADMIN_EMAIL: ${DEMO_ADMIN_EMAIL:-admin@estante.local}
+      DEMO_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:?Ejecuta python scripts/preparar_entorno.py}
+      DEMO_ADMIN_NAME: ${DEMO_ADMIN_NAME:-Administración Estante}
+      DEMO_READER_PASSWORD: ${DEMO_READER_PASSWORD:-}
+    ports:
+      - 127.0.0.1:${AUTH_PORT:-8001}:8000
+    networks: [app-net, auth-net]
+    depends_on:
+      auth-db: {condition: service_healthy}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 35s
+    healthcheck:
+      test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/ready/",timeout=3)']
+      interval: 10s
+      timeout: 5s
+      start_period: 40s
+      retries: 5
+    restart: unless-stopped
+
+  catalog-service:
+    build: ./catalog-service
+    image: estante-catalogo:1.0
+    command: [sh, -c, 'python manage.py migrate --noinput && python manage.py seed_demo && exec gunicorn catalog_service.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 2 --timeout 30 --graceful-timeout 20 --access-logfile - --error-logfile -']
+    environment:
+      DATABASE_URL: postgresql://${CATALOG_DB_USER:-cataloguser}:${CATALOG_DB_PASSWORD}@catalog-db:5432/${CATALOG_DB_NAME:-catalogdb}
+      DJANGO_SECRET_KEY: ${CATALOG_DJANGO_SECRET_KEY:?Ejecuta python scripts/preparar_entorno.py}
+      DJANGO_DEBUG: 'false'
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1,auth-service,catalog-service,estante.local}
+      JWT_SECRET: ${JWT_SECRET:?Ejecuta python scripts/preparar_entorno.py}
+      JWT_ISSUER: ${JWT_ISSUER:-estante-auth}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-estante-catalogo}
+      JWT_EXPIRATION_SECONDS: ${JWT_EXPIRATION_SECONDS:-3600}
+      AUTH_SERVICE_URL: http://auth-service:8000
+      AUTH_CONNECT_TIMEOUT: ${AUTH_CONNECT_TIMEOUT:-1}
+      AUTH_READ_TIMEOUT: ${AUTH_READ_TIMEOUT:-2}
+      AUTH_RETRIES: ${AUTH_RETRIES:-3}
+      CATALOG_RATE: ${CATALOG_RATE:-120}
+    ports:
+      - 127.0.0.1:${CATALOG_PORT:-8002}:8000
+    networks: [app-net, catalog-net]
+    depends_on:
+      catalog-db: {condition: service_healthy}
+      auth-service: {condition: service_healthy}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 35s
+    healthcheck:
+      test: [CMD, python, -c, 'import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/ready/",timeout=3)']
+      interval: 10s
+      timeout: 5s
+      start_period: 40s
+      retries: 5
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    image: estante-interfaz:1.0
+    ports:
+      - 127.0.0.1:${FRONTEND_PORT:-8080}:8080
+    networks: [app-net]
+    depends_on:
+      auth-service: {condition: service_healthy}
+      catalog-service: {condition: service_healthy}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8080/live/']
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  auth-data:
+  catalog-data:
+networks:
+  app-net:
+  auth-net:
+    internal: true
+  catalog-net:
+    internal: true
